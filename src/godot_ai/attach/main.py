@@ -8,7 +8,7 @@ import os
 import sys
 from collections.abc import Sequence
 
-import httpx
+import httpx2 as httpx
 
 from godot_ai import __version__
 from godot_ai.attach.ensure import AttachStartupError, BackendEnsurer, probe_backend

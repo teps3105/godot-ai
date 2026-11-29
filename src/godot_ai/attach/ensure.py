@@ -19,7 +19,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
-import httpx
+## Every attach HTTP client is HTTPX2. HTTPX 0.28 binds each response to its
+## stream in a reference cycle, which keeps the closed connection's read buffer
+## (64 KiB on Windows) alive until the cycle collector reaches it; a bridge
+## opens a connection per heartbeat and probe, so those buffers pile up.
+import httpx2 as httpx
 
 from godot_ai import __version__
 from godot_ai.protocol.attach import (

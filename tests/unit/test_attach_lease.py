@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
+import weakref
+from http import HTTPStatus
 from types import SimpleNamespace
 
-import httpx
+import httpx2 as httpx
 import pytest
 from starlette.testclient import TestClient
 
+from godot_ai.attach import ensure as ensure_module
 from godot_ai.attach import lease as lease_module
 from godot_ai.attach.lease import (
     DEFAULT_MAX_ACTIVE_LEASES,
@@ -20,6 +24,7 @@ from godot_ai.attach.lease import (
     LeaseRegistry,
 )
 from godot_ai.protocol.attach import SERVER_INSTANCE_ID, tool_catalog_hash
+from godot_ai.transport.capability import CapabilityRecord
 from tests.conftest import (
     TEST_HTTP_AUTH_HEADERS,
     TEST_HTTP_CAPABILITY,
@@ -542,6 +547,64 @@ async def test_lease_client_reads_rotated_capability_for_each_request() -> None:
         f"Bearer {TEST_HTTP_CAPABILITY}",
         f"Bearer {'r' * 32}",
     ]
+
+
+async def test_attach_requests_free_responses_without_cycle_collection(monkeypatch) -> None:
+    ## A response caught in a reference cycle pins its connection's 64 KiB
+    ## Windows read buffer until the cycle collector reaches it, and an idle
+    ## bridge allocates too little to bring the collector there soon.
+    responses: list[weakref.ref] = []
+    lease_payload = {
+        "instance_id": SERVER_INSTANCE_ID,
+        "lease_id": "lease-a",
+        "heartbeat_after_seconds": 10,
+    }
+    status_payload = {
+        "name": "godot-ai",
+        "instance_id": SERVER_INSTANCE_ID,
+        "server_version": "1.0.0",
+        "attach_protocol_version": 1,
+        "ws_port": 9500,
+        "exclude_domains": [],
+        "owner_type": "attach",
+        "tool_catalog_hash": "a" * 64,
+        "package_path": "/tmp/godot_ai",
+    }
+
+    def handler(request):
+        payload = lease_payload if "lease" in request.url.path else status_payload
+        response = lease_module.httpx.Response(
+            HTTPStatus.OK, stream=lease_module.httpx.ByteStream(json.dumps(payload).encode())
+        )
+        responses.append(weakref.ref(response))
+        return response
+
+    async def ensure_backend() -> SimpleNamespace:
+        return SimpleNamespace(instance_id=SERVER_INSTANCE_ID)
+
+    http_port = ensure_module.DEFAULT_HTTP_PORT
+    transport = lease_module.httpx.MockTransport(handler)
+    lease = LeaseClient(
+        f"http://127.0.0.1:{http_port}", ensure_backend, http_capability, transport=transport
+    )
+    client_class = ensure_module.httpx.AsyncClient
+    record = CapabilityRecord(TEST_HTTP_CAPABILITY, TEST_HTTP_CAPABILITY, SERVER_INSTANCE_ID)
+    monkeypatch.setattr(ensure_module, "read_capabilities", lambda _port: record)
+
+    gc.disable()
+    try:
+        await lease._register(SERVER_INSTANCE_ID)
+        await lease._heartbeat_once()
+        monkeypatch.setattr(
+            ensure_module.httpx,
+            "AsyncClient",
+            lambda **kwargs: client_class(transport=transport, **kwargs),
+        )
+        assert await ensure_module.probe_backend(http_port) is not None
+        assert len(responses) == 3
+        assert [ref() for ref in responses] == [None, None, None]
+    finally:
+        gc.enable()
 
 
 async def test_lease_start_recovers_registration_race_and_sync_is_idempotent() -> None:

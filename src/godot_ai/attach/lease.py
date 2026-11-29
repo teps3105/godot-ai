@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-import httpx
+import httpx2 as httpx
 
 from godot_ai.attach.ensure import LOOPBACK_TLS
 from godot_ai.transport.capability import validate_capability
