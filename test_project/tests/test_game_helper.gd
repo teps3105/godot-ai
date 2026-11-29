@@ -392,6 +392,8 @@ func test_eval_liveness_probe_reports_loop_beacon() -> void:
 	assert_eq(helper._last_eval_liveness_reply.request_id, "rid-live")
 	assert_eq(helper._last_eval_liveness_reply.loop_live, true,
 		"a recent _process beacon should report a live loop")
+	assert_eq(helper._last_eval_liveness_reply.suspended, false,
+		"a detached helper should not report SceneTree suspension")
 
 	helper._last_loop_tick_msec = (
 		Time.get_ticks_msec() - (GameHelper.MAIN_LOOP_STALL_MSEC + 500)
@@ -401,6 +403,7 @@ func test_eval_liveness_probe_reports_loop_beacon() -> void:
 	assert_eq(helper._last_eval_liveness_reply.request_id, "rid-stalled")
 	assert_eq(helper._last_eval_liveness_reply.loop_live, false,
 		"a stale _process beacon should report a parked loop")
+	assert_eq(helper._last_eval_liveness_reply.suspended, false)
 	helper.free()
 
 

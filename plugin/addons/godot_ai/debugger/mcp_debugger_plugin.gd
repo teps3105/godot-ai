@@ -613,6 +613,25 @@ func is_game_capture_ready() -> bool:
 	return _game_run_active and _game_ready and _ready_run_token == _game_run_token
 
 
+func is_game_in_break() -> bool:
+	return _game_run_active and _break_active
+
+
+func _break_info_dict() -> Dictionary:
+	return {
+		"reason": _break_reason,
+		"can_debug": _break_can_debug,
+		"pre_live": _break_pre_live,
+	}
+
+
+func explain_debug_break(
+	code: String = ErrorCodes.EVAL_GAME_NOT_READY,
+	ready_wait_sec: float = EVAL_READY_WAIT_SEC,
+) -> Dictionary:
+	return _explain_not_live(get_game_status(-1, ready_wait_sec), code)
+
+
 static func with_liveness_flags(status: Dictionary) -> Dictionary:
 	var enriched := status.duplicate(true)
 	var state := str(enriched.get("status", "stopped"))
@@ -701,8 +720,10 @@ func _explain_not_live(status: Dictionary, code: String = ErrorCodes.INTERNAL_ER
 			var reason_suffix := (": %s" % break_reason) if not break_reason.is_empty() else ""
 			if bool(break_info.get("pre_live", true)):
 				message = "The game hit a script error during startup and is frozen at a debugger break%s. It cannot become live; call project_manage(op='stop') to end the run, fix the error, and relaunch. Check logs_read(source='editor', include_details=true)." % reason_suffix
-			else:
+			elif bool(break_info.get("can_debug", true)):
 				message = "The game is paused at a debugger break%s. Resume it from the editor's Debugger panel or call project_manage(op='stop')." % reason_suffix
+			else:
+				message = "The game is frozen at a debugger break (non-continuable error)%s. Focusing the window or calling resume will not unfreeze it; call project_manage(op='stop') and relaunch with project_run." % reason_suffix
 		"no_helper":
 			message = "The running game has no _mcp_game_helper autoload, so game-side tools cannot connect. If this is a headless or custom-main-loop project, use editor_screenshot(source='viewport') where applicable. Otherwise, re-enable the plugin and relaunch the game."
 		"launching":
@@ -1072,9 +1093,18 @@ func _on_screenshot_response(data: Array) -> void:
 		payload["frames_drawn"] = int(data[6])
 		payload["stale_frame"] = bool(data[7])
 		if bool(data[7]):
-			payload["note"] = ("The game window appears backgrounded or its main loop is "
-				+ "stalled; returning the last rendered frame. Focus the game window and "
-				+ "retry for a current frame.")
+			if _break_active:
+				payload["debugger_break"] = true
+				payload["break"] = _break_info_dict()
+				var reason_suffix := (": %s" % _break_reason) if not _break_reason.is_empty() else ""
+				payload["note"] = ("The game is parked at a debugger break%s; returning the last "
+					+ "rendered frame. Focusing the window will not unfreeze it — call "
+					+ "project_manage(op='stop') and relaunch (or resume from the Debugger panel "
+					+ "if debuggable).") % reason_suffix
+			else:
+				payload["note"] = ("The game window appears backgrounded or its main loop is "
+					+ "stalled; returning the last rendered frame. Focus the game window and "
+					+ "retry for a current frame.")
 	## Vision Routing: when enabled, describe the frame through the configured
 	## vision provider on a
 	## worker thread and reply with the text description instead of the raw
@@ -1313,6 +1343,10 @@ func _on_eval_liveness_timeout(request_id: String) -> void:
 	_clear_pending(request_id)
 	if connection == null or not is_instance_valid(connection):
 		return
+	if _break_active:
+		_send_error_response(connection, request_id,
+			_explain_not_live(get_game_status(-1, EVAL_READY_WAIT_SEC), ErrorCodes.EVAL_GAME_NOT_READY))
+		return
 	_send_error(connection, request_id, ErrorCodes.EVAL_GAME_NOT_READY,
 		("The game helper did not answer the liveness probe within %.0fms — the game may be backgrounded, frozen, stopped, or restarting. Focus the game window (or relaunch it) and retry."
 			% (EVAL_LIVENESS_WAIT_SEC * 1000.0)))
@@ -1331,6 +1365,7 @@ func _on_eval_liveness_response(data: Array) -> void:
 	var timeout_sec := float(pending_entry.get("eval_timeout_sec", 10.0))
 	var run_token := int(pending_entry.get("run_token", -1))
 	var loop_live := bool(data[1])
+	var suspended := bool(data[2]) if data.size() >= 3 else false
 	_clear_pending(request_id)
 	if connection == null or not is_instance_valid(connection):
 		return
@@ -1338,7 +1373,17 @@ func _on_eval_liveness_response(data: Array) -> void:
 		_send_error(connection, request_id, ErrorCodes.EVAL_GAME_NOT_READY,
 			"The game run changed while game_eval liveness was being checked — the game stopped or restarted. Retry against the current run.")
 		return
+	if _break_active:
+		_send_error_response(connection, request_id,
+			_explain_not_live(get_game_status(-1, EVAL_READY_WAIT_SEC), ErrorCodes.EVAL_GAME_NOT_READY))
+		return
 	if not loop_live:
+		if suspended:
+			var err := ErrorCodes.make(ErrorCodes.EVAL_GAME_NOT_READY,
+				"The game is currently suspended (paused via Game View or game_manage suspend), so its main loop is not advancing. Call game_manage(op='resume') and retry.")
+			err["error"]["data"] = {"suspended": true, "loop_live": false}
+			_send_error_response(connection, request_id, err)
+			return
 		_send_error(connection, request_id, ErrorCodes.EVAL_GAME_NOT_READY,
 			"The game helper is registered but its main loop is not advancing — the game window may be backgrounded or the game may be frozen. Focus the game window (or relaunch it) and retry.")
 		return
@@ -1547,8 +1592,17 @@ func _on_eval_grace(request_id: String) -> void:
 	var conn: McpConnection = pending_entry.connection
 	if conn == null or not is_instance_valid(conn):
 		return
-	_send_error(conn, request_id, ErrorCodes.EVAL_COMPILE_ERROR,
-		"Game eval failed to compile — likely a GDScript syntax/parse error. The parse error text is in the editor's Output/Debugger panel; it is not capturable from the running game. Check your eval code's syntax.")
+	var compile_msg := "Game eval failed to compile — likely a GDScript syntax/parse error."
+	if not _break_reason.is_empty():
+		compile_msg += " Reason: %s." % _break_reason
+	else:
+		compile_msg += " The parse error text is in the editor's Output/Debugger panel; it is not capturable from the running game."
+	compile_msg += " Check your eval code's syntax."
+	var compile_err := ErrorCodes.make(ErrorCodes.EVAL_COMPILE_ERROR, compile_msg)
+	if _break_active:
+		compile_err["error"]["message"] += " The game is now frozen at a debugger break; call project_manage(op='stop') and relaunch with project_run before sending further game commands."
+		compile_err["error"]["data"] = {"debugger_break": true, "break": _break_info_dict()}
+	_send_error_response(conn, request_id, compile_err)
 	if _log_buffer:
 		_log_buffer.log("[debug] !! eval compile error (%s)" % request_id)
 
@@ -1589,7 +1643,11 @@ func _on_eval_runtime_error(data: Array) -> void:
 	if connection == null or not is_instance_valid(connection):
 		return
 	var msg := "Game eval raised a runtime error: %s" % message if not message.is_empty() else "Game eval raised a runtime error (no message captured). Check logs_read(source='game')."
-	_send_error(connection, request_id, ErrorCodes.EVAL_RUNTIME_ERROR, msg)
+	var runtime_err := ErrorCodes.make(ErrorCodes.EVAL_RUNTIME_ERROR, msg)
+	if _break_active:
+		runtime_err["error"]["message"] += " The game is now frozen at a debugger break; call project_manage(op='stop') and relaunch with project_run before sending further game commands."
+		runtime_err["error"]["data"] = {"debugger_break": true, "break": _break_info_dict()}
+	_send_error_response(connection, request_id, runtime_err)
 	if _log_buffer:
 		_log_buffer.log("[debug] <- mcp:eval_runtime_error (%s): %s" % [request_id, message])
 
@@ -1695,6 +1753,10 @@ func _begin_game_debug_control(
 			_explain_not_live(get_game_status(-1, GAME_READY_WAIT_SEC), ErrorCodes.INTERNAL_ERROR))
 		return
 	if action != "debug_status":
+		if _break_active:
+			_send_error_response(connection, request_id,
+				_explain_not_live(get_game_status(-1, GAME_READY_WAIT_SEC), ErrorCodes.EVAL_GAME_NOT_READY))
+			return
 		var active_mutation := _active_game_debug_mutation()
 		if not active_mutation.is_empty():
 			var busy := ErrorCodes.make(
@@ -1784,14 +1846,29 @@ func _handle_game_debug_before(
 	var action := str(pending_entry.get("action", ""))
 	var connection: McpConnection = pending_entry.get("connection")
 	var focus_handoff := _default_focus_handoff()
+	var enriched_state: Dictionary = state.duplicate(true)
+	enriched_state["debugger_break"] = _break_active
+	if _break_active:
+		enriched_state["break"] = _break_info_dict()
 	if action == "debug_status":
 		_clear_pending(request_id)
 		if connection != null and is_instance_valid(connection):
 			connection.send_deferred_response(request_id, {"data": {
-				"action": action, "state": state, "focus_handoff": focus_handoff,
+				"action": action,
+				"state": enriched_state,
+				"game_status": get_game_status(-1, GAME_READY_WAIT_SEC),
+				"focus_handoff": focus_handoff,
 			}})
 		return
+	if _break_active:
+		_clear_pending(request_id)
+		if connection != null and is_instance_valid(connection):
+			_send_error_response(connection, request_id,
+				_explain_not_live(get_game_status(-1, GAME_READY_WAIT_SEC), ErrorCodes.EVAL_GAME_NOT_READY))
+		return
 	var suspended := bool(state.get("suspended", false))
+	if action == "resume":
+		focus_handoff = _focus_embedded_game_view()
 	if action in ["suspend", "resume"]:
 		var desired := action == "suspend"
 		if suspended == desired:
@@ -1906,10 +1983,10 @@ func _focus_embedded_game_view() -> Dictionary:
 		"embedded_process_found": false,
 		"focused": false,
 	}
-	EditorInterface.set_main_screen_editor("Game")
-	var base := EditorInterface.get_base_control()
+	var base := EditorInterface.get_base_control() if Engine.is_editor_hint() else null
 	if base == null:
 		return result
+	EditorInterface.set_main_screen_editor("Game")
 	var embedded_nodes: Array[Node] = []
 	_collect_nodes_of_class(base, "EmbeddedProcess", embedded_nodes)
 	for node in embedded_nodes:

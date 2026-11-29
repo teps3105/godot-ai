@@ -1075,6 +1075,19 @@ func quit_editor(_params: Dictionary) -> Dictionary:
 	return {"data": {"status": "quitting", "message": "Editor quit initiated"}}
 
 
+## Input/frame-advancing game_command ops that cannot be consumed while the
+## game process is parked at a remote-debugger break. Read-only inspection ops
+## (get_scene_tree, get_node_info, get_ui_elements, input_state) remain allowed.
+const _BREAK_BLOCKED_GAME_OPS: Array[String] = [
+	"input_key",
+	"type_text",
+	"input_mouse",
+	"input_gamepad",
+	"input_action",
+	"input_sequence",
+]
+
+
 func game_eval(params: Dictionary) -> Dictionary:
 	var code: String = params.get("code", "")
 	if code.is_empty():
@@ -1089,6 +1102,9 @@ func game_eval(params: Dictionary) -> Dictionary:
 			ErrorCodes.SUB_EDITOR_GAME_NOT_RUNNING,
 			"Game is not running — start the project first", false,
 			"Start the game with project_run (or wait for the user to run it), then retry.")
+
+	if _debugger_plugin.is_game_in_break():
+		return _debugger_plugin.explain_debug_break(ErrorCodes.EVAL_GAME_NOT_READY)
 
 	var request_id: String = params.get("_request_id", "")
 	if request_id.is_empty():
@@ -1136,6 +1152,11 @@ func game_command(params: Dictionary) -> Dictionary:
 			ErrorCodes.SUB_EDITOR_GAME_NOT_RUNNING,
 			"Game is not running — start the project first", false,
 			"Start the game with project_run (or wait for the user to run it), then retry.")
+
+	if op in _BREAK_BLOCKED_GAME_OPS and _debugger_plugin.is_game_in_break():
+		return _debugger_plugin.explain_debug_break(
+			ErrorCodes.EVAL_GAME_NOT_READY, McpDebuggerPlugin.GAME_READY_WAIT_SEC
+		)
 
 	var request_id: String = params.get("_request_id", "")
 	if request_id.is_empty():

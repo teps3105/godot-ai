@@ -91,10 +91,23 @@ def test_debugger_plugin_surfaces_stale_frame_metadata() -> None:
     source = _debugger_plugin_source()
     marker = "func _on_screenshot_response("
     assert marker in source
-    body = source[source.index(marker) : source.index(marker) + 1800]
+    body = source[source.index(marker) : source.index(marker) + 2200]
     assert '"stale_frame"' in body
     assert '"frames_drawn"' in body
-    # The stale note must explain the state and the recovery.
+    assert '"debugger_break"' in body
+    # The stale note must explain both debugger-break and backgrounded recovery.
+    assert "debugger break" in body
+    assert "backgrounded" in body
+
+
+def test_eval_liveness_distinguishes_break_and_suspend() -> None:
+    source = _debugger_plugin_source()
+    marker = "func _on_eval_liveness_response("
+    assert marker in source
+    body = source[source.index(marker) : source.index(marker) + 2200]
+    assert "if _break_active:" in body
+    assert "if suspended:" in body
+    assert "game_manage(op='resume')" in body
     assert "backgrounded" in body
 
 

@@ -628,6 +628,69 @@ func test_eval_liveness_negative_response_fails_fast() -> void:
 	conn.free()
 
 
+func test_eval_liveness_negative_response_during_break_reports_debugger_break() -> void:
+	var plugin := McpDebuggerPlugin.new()
+	var conn := _StubConnection.new()
+	var rid := "rid-eval-break"
+	_mark_game_live(plugin)
+	plugin.note_debug_break(false, "Invalid access to property or key 'camera'")
+	plugin._pending[rid] = {
+		"kind": "eval_liveness",
+		"connection": conn,
+		"code": "return 1",
+		"eval_timeout_sec": 10.0,
+		"run_token": plugin._game_run_token,
+	}
+	assert_true(plugin._capture("mcp:eval_liveness_response", [rid, false, false], 0))
+	assert_eq(conn.captured.size(), 1)
+	var error: Dictionary = conn.captured[0].payload.error
+	assert_eq(error.code, ErrorCodes.EVAL_GAME_NOT_READY)
+	assert_contains(error.message, "debugger break",
+		"a debugger break must not be misattributed as a backgrounded window")
+	assert_contains(error.message, "Invalid access to property or key 'camera'")
+	assert_contains(error.message, "project_manage(op='stop')")
+	assert_eq(error.data.game_status.status, "break")
+	conn.free()
+
+
+func test_eval_liveness_negative_response_when_suspended_instructs_resume() -> void:
+	var plugin := McpDebuggerPlugin.new()
+	var conn := _StubConnection.new()
+	var rid := "rid-eval-suspended"
+	_mark_game_live(plugin)
+	plugin._pending[rid] = {
+		"kind": "eval_liveness",
+		"connection": conn,
+		"code": "return 1",
+		"eval_timeout_sec": 10.0,
+		"run_token": plugin._game_run_token,
+	}
+	assert_true(plugin._capture("mcp:eval_liveness_response", [rid, false, true], 0))
+	assert_eq(conn.captured.size(), 1)
+	var error: Dictionary = conn.captured[0].payload.error
+	assert_eq(error.code, ErrorCodes.EVAL_GAME_NOT_READY)
+	assert_contains(error.message, "suspended")
+	assert_contains(error.message, "game_manage(op='resume')")
+	assert_eq(error.data.suspended, true)
+	conn.free()
+
+
+func test_eval_liveness_timeout_during_break_reports_debugger_break() -> void:
+	var plugin := McpDebuggerPlugin.new()
+	var conn := _StubConnection.new()
+	var rid := "rid-eval-probe-timeout-break"
+	_mark_game_live(plugin)
+	plugin.note_debug_break(false, "Runtime boom")
+	plugin._pending[rid] = {"kind": "eval_liveness", "connection": conn}
+	plugin._on_eval_liveness_timeout(rid)
+	assert_eq(conn.captured.size(), 1)
+	var error: Dictionary = conn.captured[0].payload.error
+	assert_eq(error.code, ErrorCodes.EVAL_GAME_NOT_READY)
+	assert_contains(error.message, "debugger break")
+	assert_contains(error.message, "Runtime boom")
+	conn.free()
+
+
 func test_eval_liveness_timeout_fails_fast() -> void:
 	var plugin := McpDebuggerPlugin.new()
 	var conn := _StubConnection.new()
@@ -3275,6 +3338,101 @@ func test_debugger_plugin_explain_not_live_post_live_break_suggests_resume() -> 
 	assert_contains(err.error.message, "paused at a debugger break")
 	assert_contains(err.error.message, "Resume")
 	assert_false(err.error.message.contains("cannot become live"), "post-live breaks are resumable, not boot failures")
+
+
+func test_debugger_plugin_explain_not_live_post_live_error_break_instructs_stop() -> void:
+	var plugin := McpDebuggerPlugin.new()
+	plugin.begin_game_run(0, true)
+	plugin._capture("mcp:hello", [], -1)
+	plugin.note_debug_break(false, "Invalid access to property 'camera'")
+	var status := plugin.get_game_status()
+
+	var err := plugin._explain_not_live(status, ErrorCodes.EVAL_GAME_NOT_READY)
+
+	assert_contains(err.error.message, "debugger break")
+	assert_contains(err.error.message, "non-continuable error")
+	assert_contains(err.error.message, "project_manage(op='stop')")
+	assert_contains(err.error.message, "Invalid access to property 'camera'")
+
+
+func test_screenshot_response_during_break_names_debugger_break() -> void:
+	var plugin := McpDebuggerPlugin.new()
+	var conn := _StubConnection.new()
+	var rid := "rid-shot-break"
+	_mark_game_live(plugin)
+	plugin.note_debug_break(false, "Invalid access to property 'camera'")
+	plugin._pending[rid] = {"connection": conn}
+
+	plugin._on_screenshot_response([rid, "iVBORw0KGgo=", 100, 50, 200, 100, 42, true])
+
+	assert_eq(conn.captured.size(), 1)
+	var data: Dictionary = conn.captured[0].payload.data
+	assert_eq(data.get("stale_frame"), true)
+	assert_eq(data.get("debugger_break"), true)
+	assert_eq(data["break"].reason, "Invalid access to property 'camera'")
+	assert_contains(str(data.get("note", "")), "debugger break")
+	assert_false(str(data.get("note", "")).contains("backgrounded"),
+		"a debugger break must not be mislabeled as a backgrounded window")
+	conn.free()
+
+
+func test_debug_status_surfaces_debugger_break_and_resume_fails_fast() -> void:
+	var plugin := McpDebuggerPlugin.new()
+	var conn := _StubConnection.new()
+	_mark_game_live(plugin)
+	plugin.note_debug_break(false, "Invalid access to property 'camera'")
+
+	# 1. debug_status succeeds and enriches state + game_status with break info
+	var rid_status := "rid-debug-status-break"
+	plugin._pending[rid_status] = {
+		"kind": "game_debug_control",
+		"phase": "before",
+		"action": "debug_status",
+		"connection": conn,
+		"run_token": plugin._game_run_token,
+	}
+	plugin._handle_game_debug_before(
+		rid_status,
+		plugin._pending[rid_status],
+		{"suspended": false, "loop_live": false, "tree_paused": false, "frames_drawn": 100, "process_ticks": 100},
+	)
+	assert_eq(conn.captured.size(), 1)
+	var status_data: Dictionary = conn.captured[0].payload.data
+	assert_eq(status_data.state.debugger_break, true)
+	assert_eq(status_data.state["break"].reason, "Invalid access to property 'camera'")
+	assert_eq(status_data.game_status.status, "break")
+
+	# 2. resume fails fast with EVAL_GAME_NOT_READY instead of returning changed=false verified=true
+	conn.captured.clear()
+	plugin._begin_game_debug_control("resume", "rid-resume-break", conn, 5.0)
+	assert_eq(conn.captured.size(), 1)
+	var err: Dictionary = conn.captured[0].payload.error
+	assert_eq(err.code, ErrorCodes.EVAL_GAME_NOT_READY)
+	assert_contains(err.message, "debugger break")
+
+	# 3. once break is cleared, idempotent resume performs embedded Game View focus handoff
+	plugin.clear_debug_break()
+	conn.captured.clear()
+	var rid_resume := "rid-resume-focus"
+	plugin._pending[rid_resume] = {
+		"kind": "game_debug_control",
+		"phase": "before",
+		"action": "resume",
+		"connection": conn,
+		"run_token": plugin._game_run_token,
+	}
+	plugin._handle_game_debug_before(
+		rid_resume,
+		plugin._pending[rid_resume],
+		{"suspended": false, "loop_live": true, "tree_paused": false, "frames_drawn": 105, "process_ticks": 105},
+	)
+	assert_eq(conn.captured.size(), 1)
+	var resume_data: Dictionary = conn.captured[0].payload.data
+	assert_eq(resume_data.changed, false)
+	assert_eq(resume_data.verified, true)
+	assert_eq(resume_data.focus_handoff.attempted, true)
+	assert_eq(resume_data.focus_handoff.main_screen, "Game")
+	conn.free()
 
 
 func test_get_logs_source_editor_includes_synthetic_break_record() -> void:

@@ -235,12 +235,22 @@ func _on_debug_message(message: String, data: Array) -> bool:
 ## #859: answer from the debugger capture without awaiting a game frame. The
 ## capture can still run while a backgrounded/frozen game's main loop cannot,
 ## so the _process beacon is the liveness signal that matters for game_eval.
+## Element 3 (`suspended`) lets the editor distinguish SceneTree suspension
+## (recoverable via game_manage resume) from a genuinely stalled/backgrounded
+## loop; older editors read the first two elements and ignore the rest.
 func _reply_eval_liveness(data: Array) -> void:
 	var request_id: String = data[0] if data.size() > 0 else ""
 	var loop_live := not _main_loop_appears_stalled()
-	_last_eval_liveness_reply = {"request_id": request_id, "loop_live": loop_live}
+	var suspended := is_inside_tree() and not can_process()
+	_last_eval_liveness_reply = {
+		"request_id": request_id,
+		"loop_live": loop_live,
+		"suspended": suspended,
+	}
 	if EngineDebugger.is_active():
-		EngineDebugger.send_message("mcp:eval_liveness_response", [request_id, loop_live])
+		EngineDebugger.send_message(
+			"mcp:eval_liveness_response", [request_id, loop_live, suspended]
+		)
 
 
 func _debug_status_snapshot() -> Dictionary:

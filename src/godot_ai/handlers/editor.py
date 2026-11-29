@@ -220,11 +220,14 @@ async def editor_screenshot(
         "undoable",
         "reason",
         # #777: source="game" staleness metadata — a capture taken while the
-        # game's main loop was frozen (backgrounded window) returns the last
-        # rendered frame with stale_frame=true and an explanatory note.
+        # game's main loop was frozen (backgrounded window or debugger break)
+        # returns the last rendered frame with stale_frame=true and an
+        # explanatory note (plus debugger_break/break when parked in a break).
         "stale_frame",
         "frames_drawn",
         "note",
+        "debugger_break",
+        "break",
         # Vision Routing: when the plugin routes a screenshot through a vision
         # API, the image is replaced by a placeholder and the text description
         # rides here so text-only models can read it (docs/vision-routing.md).
