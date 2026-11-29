@@ -12,6 +12,7 @@ from godot_ai import __version__ as _SERVER_VERSION
 from godot_ai.godot_client.client import GodotClient, GodotCommandError
 from godot_ai.handlers import editor as editor_handlers
 from godot_ai.handlers import scene as scene_handlers
+from godot_ai.handlers import testing as testing_handlers
 from godot_ai.runtime.direct import DirectRuntime
 from godot_ai.sessions.registry import SessionRegistry
 from godot_ai.transport import websocket as websocket_transport
@@ -804,6 +805,64 @@ class TestCommandRoundTrip:
 
         assert read_result["current"] == "res://from_a.tscn"
         assert write_result["path"] == "/Main/FromB"
+        await plugin_a.close()
+        await plugin_b.close()
+
+
+# ---------------------------------------------------------------------------
+# test_run across two editors on one shared server (#2236)
+# ---------------------------------------------------------------------------
+
+
+class TestSharedServerTestRun:
+    @pytest.fixture(autouse=True)
+    def _fresh_gate(self, monkeypatch):
+        ## asyncio.Lock binds to the first loop that contends it.
+        monkeypatch.setattr(testing_handlers, "_TEST_RUN_GATE_LOCK", asyncio.Lock())
+
+    async def test_silent_editor_times_out_on_schedule_while_other_plays(
+        self, harness, monkeypatch
+    ):
+        monkeypatch.setattr(testing_handlers, "TEST_RUN_TIMEOUT_SEC", 0.3)
+        plugin_a = await harness.connect_plugin(session_id="play-a", readiness="playing")
+        plugin_b = await harness.connect_plugin(session_id="test-b")
+        client = GodotClient(harness.server)
+        runtime = DirectRuntime(harness.registry, client, session_id="test-b")
+
+        ## B receives the run and never answers.
+        with pytest.raises(GodotCommandError) as caught:
+            await asyncio.wait_for(testing_handlers.test_run(runtime), timeout=3.0)
+
+        assert caught.value.code == "TEST_RUN_TIMEOUT"
+        assert (await plugin_b.recv_command())["command"] == "run_tests"
+        assert harness.registry.pending_count == 0
+        ## The breaker must still see the transport timeout.
+        assert client.circuit_breaker.snapshot("test-b")["consecutive_failures"] == 1
+        await plugin_a.close()
+        await plugin_b.close()
+
+    async def test_concurrent_runs_on_two_editors_are_serialized(self, harness):
+        plugin_a = await harness.connect_plugin(session_id="run-a")
+        plugin_b = await harness.connect_plugin(session_id="run-b")
+        client = GodotClient(harness.server)
+
+        first = asyncio.create_task(
+            testing_handlers.test_run(DirectRuntime(harness.registry, client, "run-a"))
+        )
+        command_a = await plugin_a.recv_command()
+        second = asyncio.create_task(
+            testing_handlers.test_run(DirectRuntime(harness.registry, client, "run-b"))
+        )
+        with pytest.raises(asyncio.TimeoutError):
+            await plugin_b.recv_command(timeout=0.2)
+
+        await plugin_a.send_response(command_a["request_id"], {"passed": 1})
+        command_b = await plugin_b.recv_command()
+        assert command_b["command"] == "run_tests"
+        await plugin_b.send_response(command_b["request_id"], {"passed": 2})
+
+        assert (await first)["passed"] == 1
+        assert (await second)["passed"] == 2
         await plugin_a.close()
         await plugin_b.close()
 

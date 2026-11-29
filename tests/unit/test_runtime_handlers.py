@@ -2878,6 +2878,262 @@ async def test_get_test_results_handler_verbose():
     assert client.calls[-1]["params"] == {"verbose": True}
 
 
+# --- #2236: shared-server playing gate + exclusive-run window -------------
+
+
+def _playing_registry():
+    registry = SessionRegistry()
+    registry.register(_make_session("playing-a", readiness="playing"))
+    registry.register(_make_session("idle-b"))
+    return registry
+
+
+def _shared_registry():
+    registry = SessionRegistry()
+    registry.register(_make_session("a"))
+    registry.register(_make_session("b"))
+    return registry
+
+
+class _SlowRunTestsClient(StubClient):
+    def __init__(self, run_tests_delay: float):
+        super().__init__()
+        self._delay = run_tests_delay
+
+    async def send(self, command, params=None, session_id=None, timeout=5.0, hint_policy=None):
+        if command == "run_tests":
+            ## Like the real transport: the command timeout bounds the wait.
+            async with asyncio.timeout(timeout):
+                await asyncio.sleep(self._delay)
+        return await super().send(command, params, session_id, timeout, hint_policy)
+
+
+class _ProbeFailClient(StubClient):
+    async def send(self, command, params=None, session_id=None, timeout=5.0, hint_policy=None):
+        if command == "get_editor_state":
+            raise ConnectionError("probe failed")
+        return await super().send(command, params, session_id, timeout, hint_policy)
+
+
+## Test budgets in seconds: short enough to queue past, long enough to measure.
+_SHRUNK_RUN_BUDGET_SEC = 10.0
+_UNREACHABLE_MIN_BUDGET_SEC = _SHRUNK_RUN_BUDGET_SEC
+
+
+@pytest.fixture
+def gate_lock(monkeypatch):
+    """A fresh gate per contending test: asyncio.Lock binds to the first
+    event loop that contends it, and each test runs on its own loop."""
+    lock = asyncio.Lock()
+    monkeypatch.setattr(testing_handlers, "_TEST_RUN_GATE_LOCK", lock)
+    return lock
+
+
+async def test_run_tests_handler_single_playing_editor_behavior_unchanged():
+    registry = SessionRegistry()
+    registry.register(_make_session("solo", readiness="playing"))
+    client = StubClient()
+    runtime = DirectRuntime(registry=registry, client=client)
+
+    await testing_handlers.test_run(runtime)
+
+    assert [call["command"] for call in client.calls] == ["run_tests"]
+
+
+async def test_run_tests_handler_single_editor_timeout_is_unchanged(monkeypatch):
+    """A lone editor still surfaces the transport's own TimeoutError."""
+    monkeypatch.setattr(testing_handlers, "TEST_RUN_TIMEOUT_SEC", 0.05)
+    registry = SessionRegistry()
+    registry.register(_make_session("solo"))
+    runtime = DirectRuntime(registry=registry, client=_SlowRunTestsClient(run_tests_delay=5.0))
+
+    with pytest.raises(TimeoutError):
+        await testing_handlers.test_run(runtime)
+
+
+async def test_run_tests_handler_single_editor_never_queues(gate_lock):
+    """A lone editor's concurrent call still reaches the plugin, which owns
+    the EDITOR_TEST_RUNNING refusal."""
+    client = StubClient()
+    registry = SessionRegistry()
+    registry.register(_make_session("solo"))
+    runtime = DirectRuntime(registry=registry, client=client)
+
+    async with gate_lock:
+        result = await asyncio.wait_for(testing_handlers.test_run(runtime), timeout=1.0)
+
+    assert result["passed"] == 5
+
+
+async def test_run_tests_handler_rejects_when_target_session_playing():
+    """#2236: a playing target session gets a fail-fast EDITOR_PLAYING
+    refusal, and no run_tests command is ever launched into it."""
+    client = StubClient()
+    client.live_readiness = "playing"
+    runtime = DirectRuntime(registry=_playing_registry(), client=client, session_id="playing-a")
+    with pytest.raises(GodotCommandError) as exc_info:
+        await testing_handlers.test_run(runtime)
+    assert exc_info.value.code == "EDITOR_NOT_READY"
+    assert exc_info.value.data["sub_code"] == "EDITOR_PLAYING"
+    assert not any(call["command"] == "run_tests" for call in client.calls)
+
+
+async def test_run_tests_handler_stale_playing_cache_healed_by_probe():
+    """#2236: a stale cached 'playing' that the probe disproves proceeds —
+    the gate must not strand a legitimately ready editor."""
+    client = StubClient()
+    client.live_readiness = "ready"
+    runtime = DirectRuntime(registry=_playing_registry(), client=client, session_id="playing-a")
+    result = await testing_handlers.test_run(runtime)
+    assert result["passed"] == 5
+    assert client.calls[-1]["command"] == "run_tests"
+
+
+async def test_run_tests_handler_probe_failure_trusts_playing_cache():
+    """#2236: an unreachable editor behind a cached 'playing' is refused
+    (same policy as require_writable_async) instead of launching a run."""
+    client = _ProbeFailClient()
+    runtime = DirectRuntime(registry=_playing_registry(), client=client, session_id="playing-a")
+    with pytest.raises(GodotCommandError):
+        await testing_handlers.test_run(runtime)
+    assert not any(call["command"] == "run_tests" for call in client.calls)
+
+
+async def test_run_tests_handler_other_editor_runs_while_one_is_playing():
+    """#2236: with two sessions, A playing must not block test_run on B."""
+    client = StubClient()
+    runtime = DirectRuntime(registry=_playing_registry(), client=client, session_id="idle-b")
+
+    result = await testing_handlers.test_run(runtime)
+
+    assert result["passed"] == 5
+    assert [call["command"] for call in client.calls] == ["run_tests"]
+    assert client.calls[0]["session_id"] == "idle-b"
+
+
+async def test_run_tests_handler_times_out_on_schedule_when_command_stalls(
+    monkeypatch, gate_lock
+):
+    """#2236: the exclusive-run window is bounded by TEST_RUN_TIMEOUT_SEC —
+    a run that never answers still yields a timely TEST_RUN_TIMEOUT."""
+    monkeypatch.setattr(testing_handlers, "TEST_RUN_TIMEOUT_SEC", 0.2)
+    client = _SlowRunTestsClient(run_tests_delay=5.0)
+    runtime = DirectRuntime(registry=_shared_registry(), client=client)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(GodotCommandError) as exc_info:
+        await testing_handlers.test_run(runtime)
+    assert exc_info.value.code == "TEST_RUN_TIMEOUT"
+    assert exc_info.value.data["budget_sec"] == pytest.approx(0.2)
+    assert exc_info.value.data["outcome_unknown"] is True
+    assert exc_info.value.data["retryable"] is False
+    assert loop.time() - started < 1.0
+    ## A timed-out run must free the slot for the next editor.
+    assert not gate_lock.locked()
+
+
+async def test_run_tests_handler_cancelled_run_releases_slot(gate_lock):
+    client = _SlowRunTestsClient(run_tests_delay=5.0)
+    runtime = DirectRuntime(registry=_shared_registry(), client=client)
+    call_task = asyncio.create_task(testing_handlers.test_run(runtime))
+    await asyncio.sleep(0.05)
+    assert gate_lock.locked()
+
+    call_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call_task
+
+    assert not gate_lock.locked()
+
+
+async def test_run_tests_handler_queues_behind_exclusive_run_lock(gate_lock):
+    """#2236: a concurrent test_run waits for the in-flight run instead of
+    overlapping it on the shared server."""
+    client = StubClient()
+    runtime = DirectRuntime(registry=_shared_registry(), client=client)
+
+    async with gate_lock:
+        call_task = asyncio.create_task(testing_handlers.test_run(runtime))
+        await asyncio.sleep(0.05)
+        ## Queued, not yet dispatched: the exclusive-run window is held.
+        assert not any(call["command"] == "run_tests" for call in client.calls)
+
+    result = await call_task
+    assert result["passed"] == 5
+    assert client.calls[-1]["command"] == "run_tests"
+
+
+async def test_run_tests_handler_queued_run_gets_only_remaining_budget(monkeypatch, gate_lock):
+    """#2236: the plugin's ceiling must stay inside the caller's deadline."""
+    monkeypatch.setattr(testing_handlers, "TEST_RUN_TIMEOUT_SEC", _SHRUNK_RUN_BUDGET_SEC)
+    monkeypatch.setattr(testing_handlers, "_QUEUE_WAIT_SLACK_SEC", 0.01)
+    monkeypatch.setattr(testing_handlers, "_MIN_QUEUED_RUN_BUDGET_SEC", 1.0)
+    client = StubClient()
+    runtime = DirectRuntime(registry=_shared_registry(), client=client)
+
+    async with gate_lock:
+        call_task = asyncio.create_task(testing_handlers.test_run(runtime))
+        await asyncio.sleep(0.1)
+
+    await call_task
+    budget = client.calls[-1]["timeout"]
+    assert 1.0 <= budget < 9.95
+    assert client.calls[-1]["params"]["timeout_budget_sec"] == budget
+
+
+async def test_run_tests_handler_queued_past_usable_budget_is_not_dispatched(
+    monkeypatch, gate_lock
+):
+    monkeypatch.setattr(testing_handlers, "TEST_RUN_TIMEOUT_SEC", _SHRUNK_RUN_BUDGET_SEC)
+    monkeypatch.setattr(testing_handlers, "_QUEUE_WAIT_SLACK_SEC", 0.01)
+    monkeypatch.setattr(testing_handlers, "_MIN_QUEUED_RUN_BUDGET_SEC", _UNREACHABLE_MIN_BUDGET_SEC)
+    client = StubClient()
+    runtime = DirectRuntime(registry=_shared_registry(), client=client)
+
+    async with gate_lock:
+        call_task = asyncio.create_task(testing_handlers.test_run(runtime))
+        await asyncio.sleep(0.1)
+
+    with pytest.raises(GodotCommandError) as exc_info:
+        await call_task
+    assert exc_info.value.data["outcome_unknown"] is False
+    assert exc_info.value.data["retryable"] is True
+    assert client.calls == []
+
+
+async def test_run_tests_handler_times_out_while_still_queued(monkeypatch, gate_lock):
+    monkeypatch.setattr(testing_handlers, "TEST_RUN_TIMEOUT_SEC", 0.1)
+    client = StubClient()
+    runtime = DirectRuntime(registry=_shared_registry(), client=client)
+
+    async with gate_lock:
+        with pytest.raises(GodotCommandError) as exc_info:
+            await testing_handlers.test_run(runtime)
+
+    assert exc_info.value.data["outcome_unknown"] is False
+    assert exc_info.value.data["retryable"] is True
+    assert client.calls == []
+    assert not gate_lock.locked()
+
+
+async def test_run_tests_handler_rechecks_playing_after_queueing(monkeypatch, gate_lock):
+    monkeypatch.setattr(testing_handlers, "_QUEUE_WAIT_SLACK_SEC", 0.01)
+    registry = _shared_registry()
+    client = StubClient()
+    client.live_readiness = "playing"
+    runtime = DirectRuntime(registry=registry, client=client, session_id="a")
+
+    async with gate_lock:
+        call_task = asyncio.create_task(testing_handlers.test_run(runtime))
+        await asyncio.sleep(0.1)
+        registry.record_readiness("a", "playing")
+
+    with pytest.raises(GodotCommandError) as exc_info:
+        await call_task
+    assert exc_info.value.data["sub_code"] == "EDITOR_PLAYING"
+    assert not any(call["command"] == "run_tests" for call in client.calls)
+
+
 async def test_input_map_list_handler_with_include_builtin():
     client = StubClient()
     runtime = DirectRuntime(registry=SessionRegistry(), client=client)

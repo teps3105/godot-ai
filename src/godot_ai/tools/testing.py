@@ -50,6 +50,14 @@ def register_testing_tools(mcp: FastMCP) -> None:
         The whole run has a 300s budget; the plugin aborts between tests
         shortly before it expires and returns TEST_RUN_TIMEOUT with the
         partial summary (full partials via test_manage(op="results_get")).
+        When several editors share the server, a run targeting a playing
+        editor is refused with EDITOR_NOT_READY (sub_code=EDITOR_PLAYING):
+        stop its game or target another session_id (#2236).
+        Concurrent runs then queue behind one exclusive-run slot, and
+        the whole queue+run window is bounded by the same 300s budget, so
+        the call always returns on schedule. A queued run gets only the
+        remaining budget; a TEST_RUN_TIMEOUT with retryable=true means it
+        was never sent to the editor.
         Long suites are safe — the editor services the MCP transport
         between tests — but one single test blocking the main thread for
         20s+ can still drop the session. Not allowed inside batch_execute.

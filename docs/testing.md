@@ -230,6 +230,29 @@ server's keepalive and drops the MCP session. Three consequences:
 synchronously with no transport servicing (and a 30 s server budget), which
 is exactly the starvation this design removes. Call `test_run` directly.
 
+## Several editors on one server
+
+When two or more editors share the server, `test_run` adds two guards. A lone
+editor never sees either one.
+
+- **Playing target**: a run aimed at an editor that is playing its game is
+  refused at once with `EDITOR_NOT_READY` (`sub_code: EDITOR_PLAYING`). The
+  target is the active session unless you pass `session_id`, so name the
+  editor you mean, or stop that editor's game. One live probe runs first, so
+  a stale "playing" reading does not block a ready editor.
+- **One run at a time**: a second `test_run` waits for the run in flight,
+  even when the two target different editors. The wait and the run share the
+  same 300 s budget, so the call still returns on schedule. A run that had to
+  wait is sent with only the remaining budget. `TEST_RUN_TIMEOUT` with
+  `retryable: true` means the run never reached the editor; with
+  `outcome_unknown: true` it was sent and did not answer in time, so check
+  `test_manage(op="results_get")` before running again.
+
+The `attach` bridge adds a last bound of its own. If the server never answers
+at all, the bridge stops waiting 30 s after the budget and returns
+`TEST_RUN_TIMEOUT` with `outcome_unknown: true`. It does not send the run
+again.
+
 ## Testing your own game
 
 Everything above works in any project with the plugin enabled: discovery is

@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
+from types import MappingProxyType
 from typing import Any
 
 import anyio
@@ -19,10 +20,11 @@ from fastmcp.server.providers.proxy import ProxyProvider, ProxyTool
 from mcp.shared.exceptions import MCPError
 from mcp.types import CONNECTION_CLOSED, INTERNAL_ERROR, CallToolRequestParams, TextContent
 
-from godot_ai.attach.ensure import AttachStartupError, BackendStatus
+from godot_ai.attach.ensure import LOOPBACK_TLS, AttachStartupError, BackendStatus
 from godot_ai.fastmcp_compat import ToolResult
 from godot_ai.middleware.godot_command_error import GodotCommandErrorToolResult
 from godot_ai.protocol.errors import ErrorCode
+from godot_ai.protocol.timeouts import TEST_RUN_TIMEOUT_SEC
 from godot_ai.transport.capability import validate_capability
 
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
@@ -33,6 +35,19 @@ DEFAULT_DISPATCH_MONITOR_SECONDS = 1.0
 DEFAULT_MONITOR_PROBE_TIMEOUT_SECONDS = 5.0
 DEFAULT_MONITOR_FAILURE_THRESHOLD = 3
 
+## #2236: the downstream read phase is deliberately unbounded because the
+## backend owns each tool's budget. That leaves one hole: when the backend
+## never answers at all (a wedged event loop, or a same-instance stream that
+## stalls after dispatch), the only escape was upstream cancellation, which
+## batch callers do not provide — ``test_run`` then waited forever even though
+## the backend's own ceiling is TEST_RUN_TIMEOUT_SEC. Bound the known
+## game-level budgets by a safety margin PAST that ceiling: a healthy backend
+## has always answered by then, so single-editor calls never observe this.
+TOOL_CALL_SAFETY_MARGIN_SECONDS = 30.0  # see docs/testing.md "Several editors on one server"
+DEFAULT_TOOL_CALL_BUDGETS: Mapping[str, float] = MappingProxyType(
+    {"test_run": TEST_RUN_TIMEOUT_SEC}
+)
+
 EnsureReady = Callable[[], Awaitable[BackendStatus]]
 ObserveBackend = Callable[[], Awaitable[BackendStatus | None]]
 CapabilityProvider = Callable[[], str]
@@ -40,6 +55,15 @@ CapabilityProvider = Callable[[], str]
 
 class _BackendChanged(RuntimeError):
     """The monitored backend identity changed while an operation was in flight."""
+
+
+class _BudgetExceeded(RuntimeError):
+    """The backend stayed silent past a tool's own budget plus the safety margin."""
+
+    def __init__(self, tool_name: str, budget_seconds: float) -> None:
+        super().__init__(f"{tool_name!r} exceeded its {budget_seconds:.0f}s budget")
+        self.tool_name = tool_name
+        self.budget_seconds = budget_seconds
 
 
 @dataclass(frozen=True)
@@ -210,7 +234,7 @@ def _http_client_factory(
         # A redirect can move the capability or repeat an already dispatched mutation.
         follow_redirects=False,
         timeout=timeout,
-        transport=RecordingAsyncHTTPTransport(),
+        transport=RecordingAsyncHTTPTransport(verify=LOOPBACK_TLS),
         event_hooks={"response": [_record_http_error_response]},
         trust_env=False,
     )
@@ -315,6 +339,30 @@ def _outcome_unknown_result(tool_name: str) -> ToolResult:
     )
 
 
+def _budget_exceeded_result(exc: _BudgetExceeded) -> ToolResult:
+    """A bounded wait ended with no backend answer: emit the tool's own timeout code.
+
+    Semantically this is the same situation as ``TRANSPORT_OUTCOME_UNKNOWN``
+    (the call may have run; it is never replayed), but the agent asked for
+    the budget's timeout on time (#2236), so the result carries the tool's
+    timeout code instead of an open-ended transport failure.
+    """
+
+    hint = (
+        "The shared Godot AI backend stayed silent past its own budget; it is wedged or "
+        "its response stream stalled after dispatch. The call may have completed and was "
+        "deliberately not retried."
+    )
+    if exc.tool_name == "test_run":
+        hint += ' Use test_manage(op="results_get") to inspect surviving partial results.'
+    return _error_result(
+        ErrorCode.TEST_RUN_TIMEOUT if exc.tool_name == "test_run" else ErrorCode.DEFERRED_TIMEOUT,
+        f"{exc.tool_name!r} received no backend response within {exc.budget_seconds:.0f}s.",
+        hint,
+        data={"outcome_unknown": True, "budget_sec": exc.budget_seconds},
+    )
+
+
 def _startup_error_result(exc: AttachStartupError) -> ToolResult:
     return _error_result(
         exc.code,
@@ -382,13 +430,30 @@ class AttachRecoveryMiddleware(Middleware):
         *,
         dispatch_monitor_seconds: float = DEFAULT_DISPATCH_MONITOR_SECONDS,
         monitor_failure_threshold: int = DEFAULT_MONITOR_FAILURE_THRESHOLD,
+        tool_call_budgets: Mapping[str, float] | None = None,
+        safety_margin_seconds: float = TOOL_CALL_SAFETY_MARGIN_SECONDS,
     ) -> None:
         if monitor_failure_threshold < 1:
             raise ValueError("monitor_failure_threshold must be at least 1")
+        if safety_margin_seconds < 0:
+            raise ValueError("safety_margin_seconds must not be negative")
+        budgets = DEFAULT_TOOL_CALL_BUDGETS if tool_call_budgets is None else tool_call_budgets
+        if any(budget <= 0 for budget in budgets.values()):
+            raise ValueError("tool call budgets must be positive")
         self._ensure_ready = ensure_ready
         self._observe_backend = observe_backend
         self._dispatch_monitor_seconds = dispatch_monitor_seconds
         self._monitor_failure_threshold = monitor_failure_threshold
+        self._tool_call_budgets = MappingProxyType(dict(budgets))
+        self._safety_margin_seconds = safety_margin_seconds
+
+    def tool_call_deadline(self, tool_name: str) -> float | None:
+        """Backend budget plus margin for budgeted tools, ``None`` for the rest."""
+
+        budget = self._tool_call_budgets.get(tool_name)
+        if budget is None:
+            return None
+        return budget + self._safety_margin_seconds
 
     async def on_request(
         self,
@@ -433,13 +498,16 @@ class AttachRecoveryMiddleware(Middleware):
         call_next: CallNext[CallToolRequestParams, ToolResult],
     ) -> ToolResult:
         token = _OPERATION_TRACE.set(OperationTrace())
+        deadline = self.tool_call_deadline(context.message.name)
         try:
             try:
                 initial_status = await self._ensure_ready()
             except AttachStartupError as ensure_exc:
                 return _startup_error_result(ensure_exc)
             try:
-                return await self._run_with_instance_monitor(context, call_next, initial_status)
+                return await self._run_budgeted(context, call_next, initial_status, deadline)
+            except _BudgetExceeded as exc:
+                return _budget_exceeded_result(exc)
             except _BackendChanged:
                 return _outcome_unknown_result(context.message.name)
             except asyncio.CancelledError:
@@ -458,7 +526,9 @@ class AttachRecoveryMiddleware(Middleware):
             except AttachStartupError as ensure_exc:
                 return _startup_error_result(ensure_exc)
             try:
-                return await self._run_with_instance_monitor(context, call_next, retry_status)
+                return await self._run_budgeted(context, call_next, retry_status, deadline)
+            except _BudgetExceeded as exc:
+                return _budget_exceeded_result(exc)
             except AttachStartupError as ensure_exc:
                 return _startup_error_result(ensure_exc)
             except _BackendChanged:
@@ -475,6 +545,39 @@ class AttachRecoveryMiddleware(Middleware):
                 raise
         finally:
             _OPERATION_TRACE.reset(token)
+
+    async def _run_budgeted(
+        self,
+        context: MiddlewareContext[Any],
+        call_next: CallNext[Any, Any],
+        status: BackendStatus,
+        deadline: float | None,
+    ) -> Any:
+        """Run one tools/call attempt, giving up once the backend's own budget is past.
+
+        Cancellation is the mechanism (``_run_with_instance_monitor`` is
+        cancellation-clean), so a wedged downstream wait cannot outlive the
+        tool's ceiling. Only budgeted tools are bounded; every other tool keeps
+        the deliberately unbounded read phase.
+        """
+
+        if deadline is None:
+            return await self._run_with_instance_monitor(context, call_next, status)
+        budget = deadline - self._safety_margin_seconds
+        call_task = asyncio.create_task(self._run_with_instance_monitor(context, call_next, status))
+        try:
+            done, _pending = await asyncio.wait((call_task,), timeout=deadline)
+            if call_task in done:
+                return call_task.result()
+        finally:
+            # Covers both our deadline and upstream cancellation: join the
+            # downstream task so its cleanup finishes before this call does.
+            if not call_task.done():
+                call_task.cancel()
+                await asyncio.gather(call_task, return_exceptions=True)
+        ## Our own deadline, not a downstream TimeoutError: the local wait was
+        ## cancelled (never replayed); report the tool's timeout code.
+        raise _BudgetExceeded(context.message.name, budget)
 
     async def _run_with_instance_monitor(
         self,
@@ -554,8 +657,9 @@ def create_attach_proxy(
         # the bridge sessionless. MCP request deadlines are disabled; the HTTP
         # factory separately retains bounded connect/write/pool phases.
         # A same-instance stream loss, or a request task that dies without a
-        # response, can wait indefinitely; upstream cancellation is
-        # the safe escape hatch and must remain cancellation-clean.
+        # response, can wait indefinitely; upstream cancellation is the safe
+        # escape hatch and must remain cancellation-clean. Budgeted tools
+        # (test_run) additionally stop at their backend budget plus margin.
         return Client(
             transport,
             mode="legacy",

@@ -36,6 +36,7 @@ from godot_ai.attach.proxy import (
 )
 from godot_ai.fastmcp_compat import ToolResult
 from godot_ai.protocol.attach import ATTACH_PROTOCOL_VERSION
+from godot_ai.protocol.timeouts import TEST_RUN_TIMEOUT_SEC
 from tests.conftest import TEST_HTTP_CAPABILITY
 
 
@@ -142,6 +143,159 @@ async def test_test_run_unknown_outcome_names_idempotent_probe() -> None:
     hint = result.to_mcp_result().structured_content["error"]["data"]["hint"]
 
     assert 'test_manage(op="results_get")' in hint
+    assert result.to_mcp_result().structured_content["error"]["code"] == "TRANSPORT_OUTCOME_UNKNOWN"
+
+
+async def test_test_run_silent_backend_returns_timeout_at_budget_plus_margin() -> None:
+    """#2236: a backend that never answers must not hold test_run forever."""
+
+    async def ensure() -> BackendStatus:
+        return _status()
+
+    async def observe() -> BackendStatus:
+        return _status()
+
+    downstream_cancelled = asyncio.Event()
+
+    async def call_next(_context: Any) -> ToolResult:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            downstream_cancelled.set()
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    middleware = AttachRecoveryMiddleware(
+        ensure,
+        observe,
+        dispatch_monitor_seconds=0.001,
+        tool_call_budgets={"test_run": 0.05},
+        safety_margin_seconds=0.0,
+    )
+    result = await middleware.on_call_tool(_context(tool_name="test_run"), call_next)
+    mcp_result = result.to_mcp_result()
+    error = mcp_result.structured_content["error"]
+
+    assert mcp_result.is_error is True
+    assert error["code"] == "TEST_RUN_TIMEOUT"
+    assert error["data"]["sub_code"] == "TEST_RUN_TIMEOUT"
+    assert error["data"]["retryable"] is False
+    assert error["data"]["outcome_unknown"] is True
+    assert error["data"]["budget_sec"] == 0.05
+    assert 'test_manage(op="results_get")' in error["data"]["hint"]
+    assert downstream_cancelled.is_set()
+
+
+async def test_cancelling_budgeted_call_joins_downstream_cleanup() -> None:
+    started = asyncio.Event()
+    cleaned = False
+
+    async def ensure() -> BackendStatus:
+        return _status()
+
+    async def call_next(_context: Any) -> ToolResult:
+        nonlocal cleaned
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.01)
+            cleaned = True
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    task = asyncio.create_task(
+        AttachRecoveryMiddleware(ensure).on_call_tool(_context(tool_name="test_run"), call_next)
+    )
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cleaned
+
+
+async def test_budget_deadline_bounds_the_single_replay_path_too() -> None:
+    calls = 0
+
+    async def ensure() -> BackendStatus:
+        return _status()
+
+    async def call_next(_context: Any) -> ToolResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ConnectError("refused", request=httpx.Request("POST", "http://x"))
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    middleware = AttachRecoveryMiddleware(
+        ensure,
+        tool_call_budgets={"test_run": 0.05},
+        safety_margin_seconds=0.0,
+    )
+    result = await middleware.on_call_tool(_context(tool_name="test_run"), call_next)
+    error = result.to_mcp_result().structured_content["error"]
+
+    assert calls == 2
+    assert error["code"] == "TEST_RUN_TIMEOUT"
+
+
+async def test_backend_answer_within_budget_passes_through_untouched() -> None:
+    async def ensure() -> BackendStatus:
+        return _status()
+
+    async def call_next(_context: Any) -> ToolResult:
+        await asyncio.sleep(0.01)
+        return ToolResult(content=[TextContent(type="text", text="ok")])
+
+    middleware = AttachRecoveryMiddleware(
+        ensure,
+        tool_call_budgets={"test_run": 0.5},
+        safety_margin_seconds=0.0,
+    )
+    result = await middleware.on_call_tool(_context(tool_name="test_run"), call_next)
+
+    assert result.content[0].text == "ok"
+
+
+async def test_unbudgeted_tools_keep_the_deliberately_unbounded_read_phase() -> None:
+    async def ensure() -> BackendStatus:
+        return _status()
+
+    async def call_next(_context: Any) -> ToolResult:
+        await asyncio.sleep(0.02)
+        return ToolResult(content=[TextContent(type="text", text="ok")])
+
+    middleware = AttachRecoveryMiddleware(
+        ensure,
+        tool_call_budgets={"test_run": 0.01},
+        safety_margin_seconds=0.0,
+    )
+    result = await middleware.on_call_tool(_context(tool_name="node_create"), call_next)
+
+    assert result.content[0].text == "ok"
+    assert middleware.tool_call_deadline("node_create") is None
+
+
+def test_default_deadline_is_test_run_budget_plus_safety_margin() -> None:
+    async def ensure() -> BackendStatus:
+        return _status()  # pragma: no cover
+
+    middleware = AttachRecoveryMiddleware(ensure)
+
+    assert middleware.tool_call_deadline("test_run") == pytest.approx(
+        TEST_RUN_TIMEOUT_SEC + proxy_module.TOOL_CALL_SAFETY_MARGIN_SECONDS
+    )
+    assert set(proxy_module.DEFAULT_TOOL_CALL_BUDGETS) == {"test_run"}
+
+
+def test_recovery_middleware_rejects_invalid_budget_configuration() -> None:
+    async def ensure() -> BackendStatus:
+        return _status()  # pragma: no cover
+
+    with pytest.raises(ValueError, match="must not be negative"):
+        AttachRecoveryMiddleware(ensure, safety_margin_seconds=-1.0)
+    with pytest.raises(ValueError, match="must be positive"):
+        AttachRecoveryMiddleware(ensure, tool_call_budgets={"test_run": 0.0})
 
 
 async def test_safe_request_retries_after_transport_failure() -> None:
@@ -1176,3 +1330,15 @@ async def test_application_rpc_error_is_not_transport_loss(
         await AttachRecoveryMiddleware(ensure).on_call_tool(_context(), call_next)
     assert caught.value is failure
     assert calls == 1
+
+
+def test_attach_clients_share_one_tls_context() -> None:
+    """A context per heartbeat or operation grew each idle bridge to gigabytes."""
+    from godot_ai.attach.ensure import LOOPBACK_TLS
+    from godot_ai.attach.lease import LeaseClient
+    from godot_ai.attach.proxy import _http_client_factory
+
+    capability = "a" * 64
+    lease = LeaseClient("http://127.0.0.1:1", None, lambda: capability)
+    for client in (lease._client(), _http_client_factory(lambda: capability)):
+        assert client._transport._pool._ssl_context is LOOPBACK_TLS
