@@ -153,7 +153,7 @@ func test_episode_snapshot_never_exposes_transport_capabilities() -> void:
 	assert_false(launch.has("ws_capability"))
 
 
-func test_authenticated_endpoint_loss_blocks_then_schedules_a_bounded_reprobe() -> void:
+func test_authenticated_endpoint_loss_blocks_then_schedules_a_reprobe() -> void:
 	var manager := _manager()
 	_complete_adoption(manager)
 	manager.transport_lost("endpoint vanished")
@@ -163,7 +163,7 @@ func test_authenticated_endpoint_loss_blocks_then_schedules_a_bounded_reprobe() 
 	assert_true(snapshot.connection_blocked, "the connection is revoked until the server re-proves itself")
 	assert_false(snapshot.can_recover_incompatible)
 	assert_eq(int(snapshot.recovery_attempt), 1)
-	assert_contains(str(snapshot.message), "attempt 1 of 5")
+	assert_contains(str(snapshot.message), "(attempt 1)")
 	## The scheduled attempt runs the ordinary start path: probe first.
 	var episode_id := int(manager.episode_snapshot().id)
 	assert_true(manager.recover_lost_endpoint(episode_id))
@@ -260,19 +260,18 @@ func test_endpoint_reprobe_failure_keeps_grant_without_stopping_or_launching() -
 		assert_eq(effects, [Lifecycle.PROBE], "inconclusive probes never kill or duplicate a live backend")
 
 
-func test_endpoint_reprobe_gives_up_after_its_budget() -> void:
+func test_endpoint_reprobe_keeps_retrying_past_the_exponential_segment() -> void:
 	var manager := _manager()
 	manager._endpoint_recovery_attempts = Lifecycle.ENDPOINT_RECOVERY_DELAYS_SECONDS.size()
 	_complete_adoption(manager)
-	## Lost again well inside the stability minute: the budget carries over.
+	## Lost again well inside the stability minute: the attempt count carries over.
 	manager.transport_lost("endpoint vanished")
 	var snapshot := manager.get_status_dict()
 	assert_eq(snapshot.episode_state, Lifecycle.BLOCKED)
-	assert_contains(str(snapshot.message), "gave up after 5 attempts")
-	assert_eq(int(snapshot.recovery_attempt), 5)
-	assert_false(manager.recover_lost_endpoint(int(manager.episode_snapshot().id)),
-		"no attempt is left; the dock's Restart is the route")
-	assert_eq(manager.episode_snapshot().state, Lifecycle.BLOCKED)
+	assert_contains(str(snapshot.message), "Re-probing in 60s (attempt 6; keeps retrying)")
+	assert_eq(int(snapshot.recovery_attempt), 6)
+	assert_true(manager.recover_lost_endpoint(int(manager.episode_snapshot().id)))
+	assert_eq(manager.episode_snapshot().state, Lifecycle.STARTING)
 
 
 func test_endpoint_reprobe_budget_resets_once_the_server_holds() -> void:
@@ -1097,7 +1096,7 @@ func test_endpoint_recovery_snapshot_is_coherent_at_publication() -> void:
 	manager.transport_lost("socket closed")
 	assert_eq(snapshots.size(), 1)
 	assert_eq(snapshots[0].reason, "endpoint_lost")
-	assert_true(snapshots[0].recovery_pending, "the final scheduled retry is still pending")
+	assert_true(snapshots[0].recovery_pending, "the last exponential retry is pending")
 	assert_eq(int(snapshots[0].recovery_attempt), 5)
 	assert_true(manager.recover_lost_endpoint(int(snapshots[0].episode_id)))
 	assert_false(manager.get_status_dict().recovery_pending)
@@ -1109,8 +1108,8 @@ func test_endpoint_recovery_snapshot_is_coherent_at_publication() -> void:
 	manager.transport_lost("socket closed again")
 	assert_eq(snapshots.size(), 1)
 	assert_eq(snapshots[0].reason, "endpoint_lost")
-	assert_false(snapshots[0].recovery_pending, "exhaustion must not advertise a sixth retry")
-	assert_false(manager.recover_lost_endpoint(int(snapshots[0].episode_id)))
+	assert_true(snapshots[0].recovery_pending, "the ceiling retry is pending")
+	assert_eq(int(snapshots[0].recovery_attempt), 6)
 
 
 func test_superseded_endpoint_recovery_snapshot_is_not_pending() -> void:

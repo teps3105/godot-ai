@@ -2792,7 +2792,7 @@ func test_unsupported_remote_access_heading_does_not_claim_server_exited() -> vo
 	dock.free()
 
 
-func test_endpoint_loss_status_distinguishes_pending_exhausted_and_connected() -> void:
+func test_endpoint_loss_status_distinguishes_reconnecting_and_connected() -> void:
 	var dock := McpDockScript.new()
 	dock._build_ui()
 	dock._startup_grace_until_msec = 0
@@ -2813,9 +2813,9 @@ func test_endpoint_loss_status_distinguishes_pending_exhausted_and_connected() -
 	manager._episode["state"] = McpServerLifecycleManager.READY
 	manager.transport_lost("Only the editor socket closed again.")
 	dock._update_status()
-	assert_eq(dock._status_label.text, "Connection lost")
-	assert_eq(dock._status_icon.color, Color.RED)
-	assert_contains(dock._crash_output.get_parsed_text(), "gave up after 5 attempts")
+	assert_eq(dock._status_label.text, "Connection lost; reconnecting...")
+	assert_eq(dock._status_icon.color, McpDockScript.COLOR_AMBER)
+	assert_contains(dock._crash_output.get_parsed_text(), "keeps retrying")
 	dock.present_lifecycle_snapshot({"state": McpServerState.READY})
 	dock.present_transport_snapshot({"connected": true, "status": {"phase": "connected"}})
 	dock._update_status()
