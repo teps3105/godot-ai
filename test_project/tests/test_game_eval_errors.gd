@@ -483,15 +483,22 @@ func test_compile_reports_caller_lines() -> void:
 
 func test_compile_report_keeps_only_reload_errors() -> void:
 	## Errors other code prints during the reload window are not the caller's.
+	## A script the caller's code depends on reports through its own reload:
+	## those errors keep the engine's file and line, which no shift maps to
+	## the caller's code.
+	var dependency_line := EvalScript.CALLER_FIRST_LINE + 5
 	var entries: Array[Dictionary] = [
 		{"function": "Node::_process", "file": "core/foo.cpp", "line": 3, "message": "unrelated"},
 		{"function": "GDScript::reload", "file": "built-in", "line": EvalScript.CALLER_FIRST_LINE + 1, "message": "Parse Error: second"},
 		{"function": "GDScript::reload", "file": "built-in", "line": EvalScript.CALLER_FIRST_LINE + 1, "message": "Parse Error: second"},
+		{"function": "GDScript::reload", "file": "res://tests/fixtures/broken.gd", "line": dependency_line, "message": "Parse Error: in a dependency"},
 	]
 	var report: Dictionary = EvalCompileProbe._report(1, entries)
 	assert_false(report["ok"], "a failed reload is reported as failing")
-	assert_eq(report["errors"], PackedStringArray(["line 2: Parse Error: second"]),
-		"only the reload's own errors, once each, at the caller's line")
+	assert_eq(report["errors"], PackedStringArray([
+		"line 2: Parse Error: second",
+		"res://tests/fixtures/broken.gd:%d: Parse Error: in a dependency" % dependency_line,
+	]), "the wrapper's own errors once each at the caller's line; a dependency's with the engine's file and line")
 	assert_true(EvalCompileProbe._report(0, entries)["ok"], "a reload that returns OK compiles, whatever else was printed")
 
 
