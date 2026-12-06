@@ -1527,8 +1527,12 @@ func _send_eval(
 	var grace_callable := func() -> void: _on_eval_grace(request_id)
 	grace.timeout.connect(grace_callable)
 
+	## The session the eval went to. An error reply resumes this session, not
+	## whichever game is bound by then: a run start clears the binding without
+	## failing pending evals, and a later attach can bind another game.
 	_pending[request_id] = {
 		"session_id": _game_session_id,
+		"session": session,
 		"kind": "eval",
 		"connection": connection,
 		"run_token": _game_run_token,
@@ -1698,7 +1702,7 @@ func _on_eval_grace(request_id: String) -> void:
 	## The reply has nowhere to go, but the break this eval caused still needs
 	## undoing: the resume goes through the debugger session, not the connection.
 	if conn == null or not is_instance_valid(conn):
-		_resume_game_after_eval_error()
+		_resume_game_after_eval_error(pending_entry.get("session"))
 		return
 	_send_error(conn, request_id, ErrorCodes.EVAL_COMPILE_ERROR,
 		"Game eval failed to compile — likely a GDScript syntax/parse error. The parse error text is in the editor's Output/Debugger panel; it is not capturable from the running game. Check your eval code's syntax.")
@@ -1707,7 +1711,7 @@ func _on_eval_grace(request_id: String) -> void:
 	## Residual case: the editor-side pre-compile passed but the game still
 	## failed to parse. The (now-resumed) game may be parked at the parse
 	## break — resume it like the runtime-error path does.
-	_resume_game_after_eval_error()
+	_resume_game_after_eval_error(pending_entry.get("session"))
 
 
 ## #490: the game sends this the instant reload() of the eval source
@@ -1746,13 +1750,13 @@ func _on_eval_runtime_error(data: Array) -> void:
 	## The reply has nowhere to go, but the break this eval caused still needs
 	## undoing: the resume goes through the debugger session, not the connection.
 	if connection == null or not is_instance_valid(connection):
-		_resume_game_after_eval_error()
+		_resume_game_after_eval_error(pending_entry.get("session"))
 		return
 	var msg := "Game eval raised a runtime error: %s" % message if not message.is_empty() else "Game eval raised a runtime error (no message captured). Check logs_read(source='game')."
 	_send_error(connection, request_id, ErrorCodes.EVAL_RUNTIME_ERROR, msg)
 	if _log_buffer:
 		_log_buffer.log("[debug] <- mcp:eval_runtime_error (%s): %s" % [request_id, message])
-	_resume_game_after_eval_error()
+	_resume_game_after_eval_error(pending_entry.get("session"))
 
 
 ## Resume the game after an error this eval caused was reported. In a debug
@@ -1763,8 +1767,12 @@ func _on_eval_runtime_error(data: Array) -> void:
 ## Sent ONLY after an error attributed to this specific eval: the game's own
 ## script errors and breakpoints the user set are left parked. One caveat: a
 ## user breakpoint that sits on the eval's own path is passed by this resume.
-func _resume_game_after_eval_error() -> void:
-	if resume_breaked_session(_game_session()) and _log_buffer:
+## `session` is the debugger session the eval was sent to, as recorded on its
+## pending entry. The binding may have moved to another game while the eval
+## was in flight; that game's break is not this eval's to undo, so the
+## binding is never consulted here.
+func _resume_game_after_eval_error(session: Variant) -> void:
+	if resume_breaked_session(session) and _log_buffer:
 		_log_buffer.log("[debug] eval error resume: sent continue + servers:foreground")
 
 
