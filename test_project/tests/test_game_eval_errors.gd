@@ -426,8 +426,18 @@ class _ResumeRecordingPlugin:
 	extends McpDebuggerPlugin
 	var resumed := 0
 
-	func _resume_game_after_eval_error() -> void:
+	func _resume_game_after_eval_error(_session: Variant) -> void:
 		resumed += 1
+
+
+## Counts how often the handlers look up the bound game.
+class _BoundProbePlugin:
+	extends McpDebuggerPlugin
+	var bound_lookups := 0
+
+	func _game_session() -> EditorDebuggerSession:
+		bound_lookups += 1
+		return null
 
 
 func test_send_eval_pre_compile_error_replies_immediately() -> void:
@@ -545,6 +555,26 @@ func test_eval_error_handlers_resume_without_connection() -> void:
 	assert_eq(plugin.resumed, 2, "both error handlers resume with no connection to answer")
 	assert_false(plugin._pending.has("rid-gone-runtime") or plugin._pending.has("rid-gone-grace"),
 		"both pending entries are cleared")
+
+
+func test_eval_error_resumes_the_session_the_eval_was_sent_to() -> void:
+	## A run start clears the binding without failing pending evals, and a
+	## later attach can bind another game. The break this eval caused stays
+	## with the game the eval went to: that session is resumed, and the
+	## current binding is never consulted.
+	var plugin := _BoundProbePlugin.new()
+	var parked := _BreakRecordingSession.new()
+	parked.breaked = true
+	plugin._pending["rid-moved"] = {"connection": null, "session": parked}
+	plugin._on_eval_runtime_error(["rid-moved", "boom"])
+	assert_eq(parked.sent, ["continue", "servers:foreground"],
+		"the game the eval parked is resumed")
+	assert_eq(plugin.bound_lookups, 0, "the current binding is not consulted")
+	plugin._pending["rid-moved-grace"] = {"connection": null, "session": parked, "acked": true, "compiled": false}
+	plugin._on_eval_grace("rid-moved-grace")
+	assert_eq(parked.sent, ["continue", "servers:foreground", "continue", "servers:foreground"],
+		"the compile-grace path resumes the same session")
+	assert_eq(plugin.bound_lookups, 0, "the current binding is still not consulted")
 
 
 # --- #518: EVAL_HUNG / EVAL_RESULT_TOO_LARGE classification ---
