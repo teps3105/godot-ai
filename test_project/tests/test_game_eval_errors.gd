@@ -506,7 +506,7 @@ func test_compile_report_keeps_only_reload_errors() -> void:
 		"gdscript://99.gd:7: Parse Error: in a script held in memory",
 		"res://tests/fixtures/broken.gd:%d: Parse Error: in a dependency" % dependency_line,
 	]), "the wrapper's own errors once each at the caller's line; a dependency's with the engine's file and line")
-	assert_true(EvalCompileProbe._report(0, entries)["ok"], "a reload that returns OK compiles, whatever else was printed")
+	assert_true(EvalCompileProbe._report(0, entries, wrapper_files)["ok"], "a reload that returns OK compiles, whatever else was printed")
 
 
 func test_send_eval_pre_compile_passes_valid_code() -> void:
