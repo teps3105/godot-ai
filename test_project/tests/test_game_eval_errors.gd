@@ -483,20 +483,27 @@ func test_compile_reports_caller_lines() -> void:
 
 func test_compile_report_keeps_only_reload_errors() -> void:
 	## Errors other code prints during the reload window are not the caller's.
-	## A script the caller's code depends on reports through its own reload:
-	## those errors keep the engine's file and line, which no shift maps to
-	## the caller's code.
+	## The wrapper is named after the probe's instance id, or path-less on an
+	## engine that leaves its path empty. A script the caller's code depends on
+	## reports through its own reload: those errors keep the engine's file and
+	## line, which no shift maps to the caller's code.
 	var dependency_line := EvalScript.CALLER_FIRST_LINE + 5
+	var wrapper_file: String = EvalCompileProbe.IN_MEMORY_FILE % 4242
+	var wrapper_files := PackedStringArray([wrapper_file, EvalCompileProbe.PATHLESS_FILE])
 	var entries: Array[Dictionary] = [
 		{"function": "Node::_process", "file": "core/foo.cpp", "line": 3, "message": "unrelated"},
-		{"function": "GDScript::reload", "file": "built-in", "line": EvalScript.CALLER_FIRST_LINE + 1, "message": "Parse Error: second"},
-		{"function": "GDScript::reload", "file": "built-in", "line": EvalScript.CALLER_FIRST_LINE + 1, "message": "Parse Error: second"},
+		{"function": "GDScript::reload", "file": wrapper_file, "line": EvalScript.CALLER_FIRST_LINE + 1, "message": "Parse Error: second"},
+		{"function": "GDScript::reload", "file": wrapper_file, "line": EvalScript.CALLER_FIRST_LINE + 1, "message": "Parse Error: second"},
+		{"function": "GDScript::reload", "file": EvalCompileProbe.PATHLESS_FILE, "line": EvalScript.CALLER_FIRST_LINE + 3, "message": "Parse Error: on an engine that leaves the path empty"},
+		{"function": "GDScript::reload", "file": EvalCompileProbe.IN_MEMORY_FILE % 99, "line": 7, "message": "Parse Error: in a script held in memory"},
 		{"function": "GDScript::reload", "file": "res://tests/fixtures/broken.gd", "line": dependency_line, "message": "Parse Error: in a dependency"},
 	]
-	var report: Dictionary = EvalCompileProbe._report(1, entries)
+	var report: Dictionary = EvalCompileProbe._report(1, entries, wrapper_files)
 	assert_false(report["ok"], "a failed reload is reported as failing")
 	assert_eq(report["errors"], PackedStringArray([
 		"line 2: Parse Error: second",
+		"line 4: Parse Error: on an engine that leaves the path empty",
+		"gdscript://99.gd:7: Parse Error: in a script held in memory",
 		"res://tests/fixtures/broken.gd:%d: Parse Error: in a dependency" % dependency_line,
 	]), "the wrapper's own errors once each at the caller's line; a dependency's with the engine's file and line")
 	assert_true(EvalCompileProbe._report(0, entries)["ok"], "a reload that returns OK compiles, whatever else was printed")

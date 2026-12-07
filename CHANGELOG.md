@@ -5,6 +5,17 @@ this file at the release's exact source commit, and its "What's Changed"
 section lists every merged pull request; this file keeps the part worth
 reading. Release engineering: [docs/releasing.md](docs/releasing.md).
 
+## Unreleased
+
+### Fixed
+
+- When the debug session switches to another run of the game while an eval
+  error is still being handled, the plugin now resumes the game the eval was
+  sent to, instead of whichever game is bound when the error is reported.
+- A parse error in a script the eval's code depends on is now reported with
+  that script's own file and line, instead of a line number shifted as if the
+  error were in the eval's code.
+
 ## 4.5.3 (2026-12-07)
 
 ### Fixed

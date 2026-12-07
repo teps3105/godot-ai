@@ -15,11 +15,15 @@ extends RefCounted
 const EvalScript := preload("res://addons/godot_ai/utils/eval_script.gd")
 
 ## GDScript::reload reports each parse error through the engine's error output
-## under its own name. Its file argument is the reloaded script's own path, or
-## PATHLESS_FILE for a script without one. The probe wrapper has no path, so
-## a path-less entry is the caller's code; an entry with a path belongs to a
-## script the caller's code depends on, reported while the engine loaded it.
+## under its own name, with the file it is reloading. That is the probe wrapper
+## for the caller's code. A script the caller's code depends on reports through
+## its own reload, under its own file.
 const RELOAD_ERROR_CALLER := "GDScript::reload"
+## What the engine calls the wrapper. A script created in memory is named after
+## its instance id when GDScript is constructed; an engine that leaves the path
+## empty reports it as PATHLESS_FILE instead. Either names the wrapper here,
+## and no dependency can share the name: one made in memory has its own id.
+const IN_MEMORY_FILE := "gdscript://%d.gd"
 const PATHLESS_FILE := "built-in"
 
 
@@ -64,14 +68,17 @@ static func compile(code: String, run_fn: String) -> Dictionary:
 	OS.add_logger(tap)
 	var result: int = probe.reload()
 	OS.remove_logger(tap)
-	return _report(result, tap.entries)
+	return _report(result, tap.entries, _wrapper_files(probe))
 
 
-## Keep only what the reload itself reported, once each. Errors in the
-## path-less wrapper have their line numbers shifted back to the caller's
-## code; a dependency's errors keep the engine's file and line, which no
-## shift maps to the caller's code.
-static func _report(result: int, entries: Array[Dictionary]) -> Dictionary:
+static func _wrapper_files(probe: GDScript) -> PackedStringArray:
+	return PackedStringArray([IN_MEMORY_FILE % probe.get_instance_id(), PATHLESS_FILE])
+
+
+## Keep only what a reload reported, once each. The wrapper's errors have
+## their line numbers shifted back to the caller's code; a dependency's keep
+## the engine's file and line, which no shift maps to the caller's code.
+static func _report(result: int, entries: Array[Dictionary], wrapper_files: PackedStringArray) -> Dictionary:
 	if result == OK:
 		return {"ok": true}
 	var errors := PackedStringArray()
@@ -79,7 +86,7 @@ static func _report(result: int, entries: Array[Dictionary]) -> Dictionary:
 		if entry["function"] != RELOAD_ERROR_CALLER:
 			continue
 		var text: String
-		if entry["file"] == PATHLESS_FILE:
+		if wrapper_files.has(entry["file"]):
 			var caller_line := int(entry["line"]) - EvalScript.CALLER_FIRST_LINE + 1
 			text = "line %d: %s" % [caller_line, entry["message"]]
 		else:
